@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """環境センサー端末の運用。D1 / R2 は wrangler の認証で直接触る (管理の口は公開していない)。
 
-  env.py register <MAC> <名前>        USB でつないだ 1 台に鍵を入れて登録する (鍵は表示も保存もしない)
+  env.py register <MAC> <名前> --tenant <id>   USB でつないだ 1 台に鍵を入れて登録する (鍵は表示も保存もしない)
   env.py wifi <MAC>                   USB でつないだ 1 台に Wi-Fi を入れる (端末で打つ。表示しない)
   env.py latest                       全台の最新の値 (校正後) と版
   env.py release <app.bin> <版> <id…|all>   版を R2 に置き、指定した端末へ Wi-Fi で配る
@@ -85,9 +85,9 @@ def register(a):
     token = secrets.token_hex(32)
     if (r := port.ask(f"ENV TOKEN {token}", "OK ENV", 5)) != "OK ENV":
         sys.exit(f"鍵を入れられません: {r}")
-    sql("INSERT INTO devices (id, name, token_hash, mac) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT (id) DO UPDATE SET name = excluded.name, token_hash = excluded.token_hash",
-        mac, a.name, hashlib.sha256(token.encode()).hexdigest(), mac)
+    sql("INSERT INTO devices (id, name, token_hash, mac, tenant_id) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT (id) DO UPDATE SET name = excluded.name, token_hash = excluded.token_hash, tenant_id = excluded.tenant_id",
+        mac, a.name, hashlib.sha256(token.encode()).hexdigest(), mac, a.tenant)
     print(f"登録しました: {mac} {a.name}")
 
 
@@ -169,7 +169,7 @@ def cmd(f, *args):
     for names, kw in args:
         c.add_argument(*names, **kw)
 MAC, IDS, FLAG = (["mac"], {}), (["ids"], {"nargs": "+"}), {"action": "store_true"}
-cmd(register, MAC, (["name"], {}), (["--renew"], FLAG))
+cmd(register, MAC, (["name"], {}), (["--tenant"], {"required": True}), (["--renew"], FLAG))
 cmd(wifi, MAC)
 cmd(latest)
 cmd(release, (["image"], {}), (["version"], {}), IDS)

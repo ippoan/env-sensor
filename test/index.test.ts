@@ -1,6 +1,6 @@
-import { applyD1Migrations, env, SELF } from "cloudflare:test";
+import { applyD1Migrations, createExecutionContext, env, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { parseReport, type Env } from "../src/index";
+import { Alc, parseReport, type Env } from "../src/index";
 
 const e = env as unknown as Env & { MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
 const TOKENS = { a: "aa".repeat(32), b: "bb".repeat(32) };
@@ -37,7 +37,7 @@ beforeEach(async () => {
 describe("measurements", () => {
   it("記録し、再送は 1 件のまま。校正は読むときに足す", async () => {
     const t0 = Date.now();
-    expect(await (await post(TOKENS.a, report())).json()).toEqual({ ok: true, ota: null });
+    expect(await (await post(TOKENS.a, report())).json()).toEqual({ ok: true, ota: null, wifi: null });
     expect((await post(TOKENS.a, report())).status).toBe(200);
     const raw = await e.DB.prepare("SELECT * FROM samples").all();
     expect(raw.results).toHaveLength(1);
@@ -91,12 +91,54 @@ describe("ota", () => {
   });
 });
 
+describe("wifi", () => {
+  const alc = () => new Alc(createExecutionContext(), e);
+  beforeEach(async () => {
+    await e.DB.prepare("UPDATE devices SET tenant_id = 't-' || id, mac = ? || id").bind("00000000000").run();
+  });
+  const viaHttp = async (over = {}) =>
+    ((await (await post(TOKENS.a, report(over))).json()) as { wifi: unknown }).wifi;
+
+  it("どちらの道でも同じものを渡し、結果が出たらパスワードを消す", async () => {
+    expect(await alc().setWifi("t-a", "a", "店 の AP", "p w")).toBe(true);
+    const offer = { rev: 1, wifi: { ssid: "店 の AP", password: "p w" } };
+    expect(await viaHttp()).toEqual(offer);
+    expect(await alc().usb("t-a", MAC.a, null)).toEqual(offer);
+    // 古い番号の結果は効かない
+    expect(await viaHttp({ wifi_result: { rev: 0, ok: true } })).toEqual(offer);
+    expect(await alc().usb("t-a", MAC.a, { rev: 1, ok: false })).toBeNull();
+    expect(await viaHttp()).toBeNull();
+    expect(await e.DB.prepare("SELECT wifi_password, wifi_state FROM devices WHERE id='a'").first())
+      .toEqual({ wifi_password: null, wifi_state: "failed" });
+    await alc().setWifi("t-a", "a", "x", "");
+    expect(await viaHttp({ wifi_result: { rev: 2, ok: true } })).toBeNull();
+    expect((await alc().devices("t-a"))[0]).toMatchObject({ wifi_state: "ok", temperature_c: 19.12 });
+  });
+
+  it("ほかのテナントの端末には触れず、一覧にパスワードを出さない", async () => {
+    expect(await alc().setWifi("t-b", "a", "x", "secret")).toBe(false);
+    await alc().setWifi("t-a", "a", "x", "secret");
+    expect(await alc().usb("t-b", MAC.a, null)).toBeNull();
+    const list = await alc().devices("t-a");
+    expect(list.map((d) => d.id)).toEqual(["a"]);
+    expect(JSON.stringify(list)).not.toContain("secret");
+  });
+
+  it("7 日渡せなければ消す", async () => {
+    await alc().setWifi("t-a", "a", "x", "secret");
+    await e.DB.prepare("UPDATE devices SET wifi_at = 1").run();
+    expect(await viaHttp()).toBeNull();
+    expect((await alc().devices("t-a"))[0].wifi_state).toBe("expired");
+    expect(await e.DB.prepare("SELECT wifi_password FROM devices WHERE id='a'").first("wifi_password")).toBeNull();
+  });
+});
+
 it("parseReport は形の違うものを断る", () => {
   expect(parseReport(JSON.stringify(report()))).not.toBeNull();
   for (const bad of [
     null, 1, report({ mac: "AA" }), report({ boot: -1 }), report({ version: "" }), report({ samples: {} }),
     report({ samples: Array(101).fill(report().samples[0]) }),
     report({ samples: [{ seq: 0, age_ms: 0, temperature_c: "1", humidity_pct: null, pressure_hpa: null }] }),
-    report({ samples: [null] }),
+    report({ samples: [null] }), report({ wifi_result: { rev: 1 } }),
   ]) expect(parseReport(JSON.stringify(bad)), JSON.stringify(bad)).toBeNull();
 });
