@@ -278,6 +278,7 @@ export interface DeviceView {
   /** 更新の指示。null は指示なし・済み */
   update: "sending" | "failed" | null;
   /** 更新中の % (端末が報告したときだけ) と、直近の失敗の理由 */
+  ota_offers: number;
   ota_percent: number | null;
   ota_error: string | null;
   last_seen_at: number | null;
@@ -306,7 +307,7 @@ export class Alc extends WorkerEntrypoint<Env> {
       `SELECT d.id, d.name, d.version, d.last_seen_at,
               CASE WHEN d.target_version IS NULL OR d.target_version = d.version THEN NULL
                    WHEN d.ota_offers < ${MAX_OTA_OFFERS} OR d.ota_percent IS NOT NULL THEN 'sending' ELSE 'failed' END AS "update",
-              d.ota_percent, d.ota_error, d.wifi_ssid, d.wifi_state, d.wifi_at,
+              d.ota_offers, d.ota_percent, d.ota_error, d.wifi_ssid, d.wifi_state, d.wifi_at,
               r.recorded_at, r.temperature_c, r.humidity_pct, r.pressure_hpa
        FROM devices d LEFT JOIN readings r ON r.device_id = d.id
          AND r.recorded_at = (SELECT max(recorded_at) FROM samples WHERE device_id = d.id)
