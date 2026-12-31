@@ -91,6 +91,23 @@ describe("ota", () => {
   });
 });
 
+describe("register", () => {
+  const alc = () => new Alc(createExecutionContext(), e);
+  const mac = "0000000000cc";
+  it("登録した鍵で送れる。入れ直すと前の鍵は使えない。ほかのテナントは奪えない", async () => {
+    const [t1, t2] = ["11".repeat(32), "22".repeat(32)];
+    expect(await alc().register("t1", mac, "釧路", t1)).toBe(true);
+    expect((await post(t1, report({ mac }))).status).toBe(200);
+    expect(await alc().register("t2", mac, "x", t2)).toBe(false);
+    expect((await post(t2, report({ mac }))).status).toBe(401);
+    expect(await alc().register("t1", mac, "帯広", t2)).toBe(true);
+    expect((await post(t1, report({ mac }))).status).toBe(401);
+    expect((await post(t2, report({ mac }))).status).toBe(200);
+    expect((await alc().devices("t1")).map((d) => d.name)).toEqual(["帯広"]);
+    expect(await e.DB.prepare("SELECT token_hash FROM devices WHERE id = ?").bind(mac).first("token_hash")).not.toBe(t2);
+  });
+});
+
 describe("wifi", () => {
   const alc = () => new Alc(createExecutionContext(), e);
   beforeEach(async () => {

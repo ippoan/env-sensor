@@ -244,6 +244,22 @@ export class Alc extends WorkerEntrypoint<Env> {
     return results;
   }
 
+  /**
+   * 端末を登録する。鍵 (小文字 hex 64 文字) は画面が作って USB で端末にも入れる。ここにはハッシュだけを残す。
+   * 登録済みなら名前と鍵を入れ直す。ほかのテナントの端末なら false
+   */
+  async register(tenantId: string, mac: string, name: string, token: string): Promise<boolean> {
+    const id = await this.env.DB.prepare(
+      `INSERT INTO devices (id, mac, name, token_hash, tenant_id) VALUES (?1, ?1, ?2, ?3, ?4)
+       ON CONFLICT (id) DO UPDATE SET name = excluded.name, token_hash = excluded.token_hash
+         WHERE devices.tenant_id = excluded.tenant_id
+       RETURNING id`,
+    )
+      .bind(mac, name, await sha256Hex(token), tenantId)
+      .first("id");
+    return id !== null;
+  }
+
   /** 次の Wi-Fi を預かり、その番号を返す。前の分は置き換わる。端末が無ければ null */
   async setWifi(tenantId: string, id: string, ssid: string, password: string): Promise<number | null> {
     return await this.env.DB.prepare(
