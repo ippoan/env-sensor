@@ -291,8 +291,13 @@ export interface DeviceView {
   pressure_hpa: number | null;
 }
 
+/** 履歴の 1 点: 時刻 (epoch ms)・温度・湿度・気圧。月ぶんを運ぶので名前を付けない */
+export type HistoryRow = [number, number | null, number | null, number | null];
+/** 履歴を 1 回に返す期間の上限 */
+const MAX_HISTORY_MS = 31 * 24 * 3600 * 1000;
+
 /**
- * alc-app の server route が使う口 (service binding)。`tenantId` は**呼び出し側が introspect した値**だけを渡す。
+ * alc-app の server route と auth-worker の MCP が使う口 (service binding)。`tenantId` は**呼び出し側が introspect した値**だけを渡す。
  * パスワードを返すのは {@link usb} (その端末を USB でつかんでいる PC) だけ。
  */
 export class Alc extends WorkerEntrypoint<Env> {
@@ -316,6 +321,22 @@ export class Alc extends WorkerEntrypoint<Env> {
       .bind(tenantId)
       .all<DeviceView>();
     return results;
+  }
+
+  /**
+   * 1 台の `from` 以上 `to` 未満の測定 (校正済み、古い順)。`stepMs` ごとの平均にまとめる。0 なら測定そのまま。
+   * 端末が無ければ null
+   */
+  async history(tenantId: string, id: string, from: number, to: number, stepMs: number): Promise<HistoryRow[] | null> {
+    if (![from, to, stepMs].every(isCount) || to - from > MAX_HISTORY_MS) throw new Error("invalid_range");
+    const device = await this.env.DB.prepare("SELECT id FROM devices WHERE tenant_id = ? AND id = ?").bind(tenantId, id).first();
+    if (!device) return null;
+    return this.env.DB.prepare(
+      `SELECT CAST(recorded_at / ?1 AS INTEGER) * ?1 AS t, round(avg(temperature_c), 2), round(avg(humidity_pct), 2), round(avg(pressure_hpa), 2)
+       FROM readings WHERE device_id = ?2 AND recorded_at >= ?3 AND recorded_at < ?4 GROUP BY t ORDER BY t`,
+    )
+      .bind(stepMs || 1, id, from, to)
+      .raw<HistoryRow>();
   }
 
   /**

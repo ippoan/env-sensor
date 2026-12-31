@@ -175,6 +175,29 @@ describe("update", () => {
   });
 });
 
+describe("history", () => {
+  const alc = () => new Alc(createExecutionContext(), e);
+  it("校正を足し、期間で切って古い順に返す。間隔ごとの平均にもできる。ほかのテナントの端末は null", async () => {
+    await e.DB.prepare("UPDATE devices SET tenant_id = 't-' || id, cal_temperature_c = 1").run();
+    const put = (seq: number, at: number, t: number | null) =>
+      e.DB.prepare("INSERT INTO samples VALUES ('a', 1, ?, ?, ?, 50, NULL)").bind(seq, at, t).run();
+    await put(3, 700_000, 30);
+    await put(1, 300_000, 20);
+    await put(2, 360_000, 21);
+    await put(4, 900_000, null);
+    expect(await alc().history("t-a", "a", 300_000, 900_000, 0)).toEqual([
+      [300_000, 21, 50, null], [360_000, 22, 50, null], [700_000, 31, 50, null],
+    ]);
+    expect(await alc().history("t-a", "a", 0, 1_000_000, 300_000)).toEqual([
+      [300_000, 21.5, 50, null], [600_000, 31, 50, null], [900_000, null, 50, null],
+    ]);
+    expect(await alc().history("t-b", "a", 0, 1_000_000, 0)).toBeNull();
+    for (const [from, to, step] of [[0, 32 * 86_400_000, 0], [0.5, 1, 0], [0, 1, -1]]) {
+      await expect(alc().history("t-a", "a", from, to, step)).rejects.toThrow("invalid_range");
+    }
+  });
+});
+
 describe("wifi", () => {
   const alc = () => new Alc(createExecutionContext(), e);
   beforeEach(async () => {
