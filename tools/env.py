@@ -143,8 +143,10 @@ def calibrate(a):
     print(f"基準 Hub 2 (…{hub['mac'][-5:]}): {hub['temperature_c']}℃ {hub['humidity_pct']}%")
     since = int(time.time() * 1000) - WINDOW_MIN * 60000
     for i in ids:
-        rows = sql("SELECT temperature_c AS t, humidity_pct AS h FROM samples "
-                   "WHERE device_id = ? AND recorded_at > ? AND temperature_c IS NOT NULL", i, since)
+        # いま付いているセンサーの測定だけ (差し替えた直後に、前の個体の値を混ぜない)
+        sensor = sql("SELECT sensor_id FROM devices WHERE id = ?", i)[0]["sensor_id"]
+        rows = sql("SELECT temperature_c AS t, humidity_pct AS h FROM samples WHERE device_id = ? "
+                   "AND recorded_at > ? AND temperature_c IS NOT NULL AND sensor_id IS ?", i, since, sensor)
         if len(rows) < WINDOW_MIN // 2:
             print(f"{i}: 直近 {WINDOW_MIN} 分の測定が {len(rows)} 件しかないので出しません")
             continue
@@ -157,7 +159,12 @@ def calibrate(a):
         elif abs(dt) > 5:
             print("  差が大きすぎます。並べて置いてあるか確かめてください (入れません)")
         elif a.apply:
-            sql("UPDATE devices SET cal_temperature_c = ?, cal_humidity_pct = ? WHERE id = ?", dt, dh, i)
+            at = int(time.time() * 1000)
+            if sensor:
+                sql("INSERT OR REPLACE INTO sensors (id, cal_temperature_c, cal_humidity_pct, calibrated_at) "
+                    "VALUES (?, ?, ?, ?)", sensor, dt, dh, at)
+            else:
+                sql("UPDATE devices SET cal_temperature_c = ?, cal_humidity_pct = ?, calibrated_at = ? WHERE id = ?", dt, dh, at, i)
             print("  入れました")
 
 

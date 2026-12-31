@@ -45,6 +45,8 @@ interface Sample {
   seq: number;
   age_ms: number;
   values: (number | null)[];
+  /** 測ったセンサーの個体 (`sht30-0123abcd`)。古い版の端末は送らない */
+  sensor: string | null;
 }
 
 interface Report {
@@ -110,8 +112,10 @@ export function parseReport(text: string): Report | null {
   const out: Sample[] = [];
   for (const s of samples) {
     const values = [s?.temperature_c, s?.humidity_pct, s?.pressure_hpa];
+    const sensor = s?.sensor ?? null;
     if (!isCount(s?.seq) || !isCount(s?.age_ms) || !values.every(isValue)) return null;
-    out.push({ seq: s.seq, age_ms: s.age_ms, values });
+    if (sensor !== null && !/^(sht30|qmp6988)-[0-9a-f]{8}$/.test(sensor)) return null;
+    out.push({ seq: s.seq, age_ms: s.age_ms, values, sensor });
   }
   return { mac, boot, version, slot, samples: out, wifi_result: wifiResult, ota };
 }
@@ -193,10 +197,22 @@ async function receive(request: Request, env: Env, now: number): Promise<Respons
     device.ota_offers < MAX_OTA_OFFERS;
 
   const insert = env.DB.prepare(
-    `INSERT INTO samples (device_id, boot, seq, recorded_at, temperature_c, humidity_pct, pressure_hpa)
-     VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+    `INSERT INTO samples (device_id, boot, seq, recorded_at, temperature_c, humidity_pct, pressure_hpa, sensor_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
   );
+  const sensor = report.samples.filter((s) => s.sensor).at(-1)?.sensor;
   await env.DB.batch([
+    // 番号を初めて送ってきた端末: 本体に付いていた補正を、いま付いているセンサーへ移す
+    ...(sensor
+      ? [
+          env.DB.prepare(
+            `INSERT INTO sensors (id, cal_temperature_c, cal_humidity_pct, calibrated_at)
+             SELECT ?, cal_temperature_c, cal_humidity_pct, calibrated_at FROM devices
+             WHERE id = ? AND sensor_id IS NULL AND calibrated_at IS NOT NULL ON CONFLICT DO NOTHING`,
+          ).bind(sensor, device.id),
+          env.DB.prepare("UPDATE devices SET sensor_id = ? WHERE id = ?").bind(sensor, device.id),
+        ]
+      : []),
     env.DB.prepare(
       `UPDATE devices SET version = ?, slot = ?, last_seen_at = ?, ota_offers = ota_offers + ?,
               ota_percent = ?, ota_error = coalesce(?, ota_error) WHERE id = ?`,
@@ -210,7 +226,7 @@ async function receive(request: Request, env: Env, now: number): Promise<Respons
       device.id,
     ),
     ...report.samples.map((s) =>
-      insert.bind(device.id, report.boot, s.seq, now - s.age_ms, ...s.values),
+      insert.bind(device.id, report.boot, s.seq, now - s.age_ms, ...s.values, s.sensor),
     ),
   ]);
 
@@ -289,6 +305,9 @@ export interface DeviceView {
   temperature_c: number | null;
   humidity_pct: number | null;
   pressure_hpa: number | null;
+  /** いま付いているセンサーの個体 (古い版の端末は null) と、それを校正した時刻 (まだなら null) */
+  sensor_id: string | null;
+  calibrated_at: number | null;
 }
 
 /** 履歴の 1 点: 時刻 (epoch ms)・温度・湿度・気圧。月ぶんを運ぶので名前を付けない */
@@ -313,7 +332,9 @@ export class Alc extends WorkerEntrypoint<Env> {
               CASE WHEN d.target_version IS NULL OR d.target_version = d.version THEN NULL
                    WHEN d.ota_offers < ${MAX_OTA_OFFERS} OR d.ota_percent IS NOT NULL THEN 'sending' ELSE 'failed' END AS "update",
               d.ota_offers, d.ota_percent, d.ota_error, d.wifi_ssid, d.wifi_state, d.wifi_at,
-              r.recorded_at, r.temperature_c, r.humidity_pct, r.pressure_hpa
+              r.recorded_at, r.temperature_c, r.humidity_pct, r.pressure_hpa,
+              d.sensor_id, CASE WHEN d.sensor_id IS NULL THEN d.calibrated_at
+                ELSE (SELECT calibrated_at FROM sensors WHERE id = d.sensor_id) END AS calibrated_at
        FROM devices d LEFT JOIN readings r ON r.device_id = d.id
          AND r.recorded_at = (SELECT max(recorded_at) FROM samples WHERE device_id = d.id)
        WHERE d.tenant_id = ? GROUP BY d.id ORDER BY d.name`,

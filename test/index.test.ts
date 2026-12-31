@@ -175,12 +175,48 @@ describe("update", () => {
   });
 });
 
+describe("センサーの個体", () => {
+  const alc = () => new Alc(createExecutionContext(), e);
+  const send = async (seq: number, sensor?: unknown) =>
+    (await post(TOKENS.a, report({ samples: [{ ...report().samples[0], seq, sensor, age_ms: 1000 - seq }] }))).status;
+  const now = async () => {
+    const [d] = await alc().devices("t-a");
+    return [d.temperature_c, d.sensor_id, d.calibrated_at];
+  };
+  beforeEach(async () => {
+    await e.DB.prepare("DELETE FROM sensors").run();
+    await e.DB.prepare("UPDATE devices SET tenant_id = 't-' || id").run();
+  });
+
+  it("★ 本体の補正を最初のセンサーが引き継ぐ。差し替えると補正は付かず、戻すと元に戻る。前の測定の補正も変わらない", async () => {
+    await e.DB.prepare("UPDATE devices SET cal_temperature_c = -1, calibrated_at = 5 WHERE id = 'a'").run();
+    await send(0);
+    expect(await now()).toEqual([18.12, null, 5]);
+    await send(1, "sht30-0000000a");
+    expect(await now()).toEqual([18.12, "sht30-0000000a", 5]);
+    await send(2, "sht30-0000000b");
+    expect(await now()).toEqual([19.12, "sht30-0000000b", null]);
+    await send(3, "sht30-0000000a");
+    expect(await now()).toEqual([18.12, "sht30-0000000a", 5]);
+    const all = await e.DB.prepare("SELECT temperature_c FROM readings ORDER BY recorded_at").all();
+    expect(all.results.map((r) => r.temperature_c)).toEqual([18.12, 18.12, 19.12, 18.12]);
+  });
+
+  it("校正していない端末のセンサーは校正なしのまま。番号の無い測定では付け替えず、形の違う番号は断る", async () => {
+    await send(0, "qmp6988-0000000c");
+    expect(await now()).toEqual([19.12, "qmp6988-0000000c", null]);
+    expect(await send(1, null)).toBe(200);
+    expect((await now())[1]).toBe("qmp6988-0000000c");
+    for (const bad of ["sht30-1", "x-0000000c", 1]) expect(await send(2, bad), String(bad)).toBe(400);
+  });
+});
+
 describe("history", () => {
   const alc = () => new Alc(createExecutionContext(), e);
   it("校正を足し、期間で切って古い順に返す。間隔ごとの平均にもできる。ほかのテナントの端末は null", async () => {
     await e.DB.prepare("UPDATE devices SET tenant_id = 't-' || id, cal_temperature_c = 1").run();
     const put = (seq: number, at: number, t: number | null) =>
-      e.DB.prepare("INSERT INTO samples VALUES ('a', 1, ?, ?, ?, 50, NULL)").bind(seq, at, t).run();
+      e.DB.prepare("INSERT INTO samples VALUES ('a', 1, ?, ?, ?, 50, NULL, NULL)").bind(seq, at, t).run();
     await put(3, 700_000, 30);
     await put(1, 300_000, 20);
     await put(2, 360_000, 21);
