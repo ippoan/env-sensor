@@ -100,7 +100,7 @@ describe("wifi", () => {
     ((await (await post(TOKENS.a, report(over))).json()) as { wifi: unknown }).wifi;
 
   it("どちらの道でも同じものを渡し、結果が出たらパスワードを消す", async () => {
-    expect(await alc().setWifi("t-a", "a", "店 の AP", "p w")).toBe(true);
+    expect(await alc().setWifi("t-a", "a", "店 の AP", "p w")).toBe(1);
     const offer = { rev: 1, wifi: { ssid: "店 の AP", password: "p w" } };
     expect(await viaHttp()).toEqual(offer);
     expect(await alc().usb("t-a", MAC.a, null)).toEqual(offer);
@@ -116,7 +116,7 @@ describe("wifi", () => {
   });
 
   it("ほかのテナントの端末には触れず、一覧にパスワードを出さない", async () => {
-    expect(await alc().setWifi("t-b", "a", "x", "secret")).toBe(false);
+    expect(await alc().setWifi("t-b", "a", "x", "secret")).toBeNull();
     await alc().setWifi("t-a", "a", "x", "secret");
     expect(await alc().usb("t-b", MAC.a, null)).toBeNull();
     const list = await alc().devices("t-a");

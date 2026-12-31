@@ -244,15 +244,14 @@ export class Alc extends WorkerEntrypoint<Env> {
     return results;
   }
 
-  /** 次の Wi-Fi を預かる。前の分は置き換わる。端末が無ければ false */
-  async setWifi(tenantId: string, id: string, ssid: string, password: string): Promise<boolean> {
-    const done = await this.env.DB.prepare(
+  /** 次の Wi-Fi を預かり、その番号を返す。前の分は置き換わる。端末が無ければ null */
+  async setWifi(tenantId: string, id: string, ssid: string, password: string): Promise<number | null> {
+    return await this.env.DB.prepare(
       `UPDATE devices SET wifi_rev = wifi_rev + 1, wifi_ssid = ?, wifi_password = ?, wifi_state = 'pending', wifi_at = ?
-       WHERE tenant_id = ? AND id = ?`,
+       WHERE tenant_id = ? AND id = ? RETURNING wifi_rev`,
     )
       .bind(ssid, password, Date.now(), tenantId, id)
-      .run();
-    return done.meta.changes > 0;
+      .first<number>("wifi_rev");
   }
 
   /** USB でつないだ PC から: 端末の結果を受け、渡す Wi-Fi があれば返す。知らない端末は null */
