@@ -1,5 +1,5 @@
 import { applyD1Migrations, createExecutionContext, env, SELF } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Alc, parseReport, type Env } from "../src/index";
 
 const e = env as unknown as Env & { MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
@@ -84,6 +84,26 @@ describe("ota", () => {
     expect(await ota(TOKENS.a)).toBeNull();
   });
 
+  it("途切れた続きから取れる", async () => {
+    const get = (range: string) =>
+      SELF.fetch(`https://env.test/v1/firmware/${SHA}.bin`, { headers: { Range: range } });
+    const rest = await get("bytes=2-");
+    expect([rest.status, rest.headers.get("Content-Length"), rest.headers.get("Content-Range")]).toEqual([206, "3", "bytes 2-4/5"]);
+    expect(await rest.text()).toBe("age");
+    expect((await get("bytes=5-")).status).toBe(416);
+  });
+
+  it("進み具合を控え、更新中には重ねて配らない。失敗の理由を残す", async () => {
+    const send = async (over = {}) => ((await (await post(TOKENS.a, report(over))).json()) as { ota: unknown }).ota;
+    const row = () => e.DB.prepare("SELECT ota_offers, ota_percent, ota_error FROM devices WHERE id = 'a'").first();
+    expect(await send()).not.toBeNull();
+    expect(await send({ ota: { percent: 40 } })).toBeNull();
+    expect(await row()).toEqual({ ota_offers: 1, ota_percent: 40, ota_error: null });
+    expect(await send({ ota: { error: "HTTP 500" } })).not.toBeNull();
+    expect(await row()).toEqual({ ota_offers: 2, ota_percent: null, ota_error: "HTTP 500" });
+    expect((await post(TOKENS.a, report({ ota: { percent: 101 } }))).status).toBe(400);
+  });
+
   it("無いイメージと知らない口は 404", async () => {
     for (const p of [`/v1/firmware/${"00".repeat(32)}.bin`, "/", "/v1/firmware/../x"]) {
       expect((await SELF.fetch(`https://env.test${p}`)).status).toBe(404);
@@ -105,6 +125,53 @@ describe("register", () => {
     expect((await post(t2, report({ mac }))).status).toBe(200);
     expect((await alc().devices("t1")).map((d) => d.name)).toEqual(["帯広"]);
     expect(await e.DB.prepare("SELECT token_hash FROM devices WHERE id = ?").bind(mac).first("token_hash")).not.toBe(t2);
+  });
+});
+
+describe("update", () => {
+  const alc = () => new Alc(createExecutionContext(), e);
+  const image = new Uint8Array(1000).fill(65);
+  image[0] = 0xe9;
+  image.set(new TextEncoder().encode("0.1.0+abc1234"), 500);
+  let calls: string[] = [];
+  const serve = (version: string, bin: Uint8Array | null) =>
+    vi.stubGlobal("fetch", async (u: URL) => {
+      calls.push(u.pathname + u.search);
+      if (u.pathname.endsWith(".json")) return Response.json({ version });
+      return bin ? new Response(bin) : new Response("", { status: 404 });
+    });
+  beforeEach(async () => {
+    calls = [];
+    await e.DB.prepare("UPDATE devices SET tenant_id = 't-' || id, version = 'old'").run();
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("最新を 1 回だけ取り込み、指示した端末だけに配る。状態は 更新中 → 済み / 失敗", async () => {
+    serve("0.1.0+abc1234", image);
+    expect(await alc().update("t-a", "a")).toBe("0.1.0+abc1234");
+    expect(await alc().update("t-a", "b")).toBeNull();
+    expect(calls.filter((c) => c.endsWith("app.bin?v=abc1234"))).toHaveLength(1);
+    const state = async () => (await alc().devices("t-a"))[0].update;
+    expect(await state()).toBe("sending");
+    expect((await alc().devices("t-b"))[0].update).toBeNull();
+    const reply = (await (await post(TOKENS.a, report())).json()) as { ota: { url: string } };
+    expect((await (await SELF.fetch(reply.ota.url)).arrayBuffer()).byteLength).toBe(1000);
+    await post(TOKENS.a, report());
+    await post(TOKENS.a, report());
+    expect(await state()).toBe("failed");
+    // もう一度押せば数え直し、版が合えば済み
+    await alc().update("t-a", "a");
+    expect(await state()).toBe("sending");
+    await post(TOKENS.a, report({ version: "0.1.0+abc1234" }));
+    expect(await state()).toBeNull();
+  });
+
+  it("取れない・中身と版が合わないイメージは配らない", async () => {
+    serve("0.1.0+abc1234", null);
+    await expect(alc().update("t-a", "a")).rejects.toThrow("release_unavailable");
+    serve("0.1.0+fffffff", image);
+    await expect(alc().update("t-a", "a")).rejects.toThrow("release_broken");
+    expect((await alc().devices("t-a"))[0].update).toBeNull();
   });
 });
 

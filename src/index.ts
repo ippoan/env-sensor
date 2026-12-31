@@ -24,6 +24,11 @@ const MAX_BODY = 64 * 1024;
 const MAX_SAMPLES = 100;
 /** 同じ版を配る回数の上限。起動できずに戻ってくる機体へ配り続けない */
 const MAX_OTA_OFFERS = 3;
+/** ファームの配布元 (ippoan/alc-app-s3 の CI が Pages に置く) */
+const RELEASE_BASE = "https://ippoan.github.io/alc-app-s3/";
+/** 端末の OTA スロットの大きさ */
+const MAX_IMAGE = 3 * 1024 * 1024;
+
 /** 渡せないまま預かる Wi-Fi の期限 */
 const WIFI_TTL_MS = 7 * 24 * 3600 * 1000;
 
@@ -49,6 +54,8 @@ interface Report {
   slot: string;
   samples: Sample[];
   wifi_result: WifiResult | null;
+  /** 更新中の % か、失敗の理由。古い版の端末は送らない */
+  ota: { percent: number } | { error: string } | null;
 }
 
 interface DeviceRow {
@@ -77,6 +84,14 @@ export function parseWifiResult(v: unknown): WifiResult | null | undefined {
   return isCount(rev) && typeof ok === "boolean" ? { rev, ok } : undefined;
 }
 
+/** 更新の進み具合。無しは null、形が違えば undefined */
+function parseOta(v: unknown): Report["ota"] | undefined {
+  if (v === undefined || v === null) return null;
+  const { percent, error } = v as Record<string, unknown>;
+  if (isCount(percent) && percent <= 100) return { percent };
+  return typeof error === "string" ? { error: error.slice(0, 200) } : undefined;
+}
+
 /** 本文を検査する。1 か所でも形が違えば全部断る (端末の不具合を黙って飲み込まない) */
 export function parseReport(text: string): Report | null {
   let body: Record<string, unknown>;
@@ -90,20 +105,23 @@ export function parseReport(text: string): Report | null {
   if (!isCount(boot) || !isText(version) || !isText(slot)) return null;
   if (!Array.isArray(samples) || samples.length > MAX_SAMPLES) return null;
   const wifiResult = parseWifiResult(body.wifi_result);
-  if (wifiResult === undefined) return null;
+  const ota = parseOta(body.ota);
+  if (wifiResult === undefined || ota === undefined) return null;
   const out: Sample[] = [];
   for (const s of samples) {
     const values = [s?.temperature_c, s?.humidity_pct, s?.pressure_hpa];
     if (!isCount(s?.seq) || !isCount(s?.age_ms) || !values.every(isValue)) return null;
     out.push({ seq: s.seq, age_ms: s.age_ms, values });
   }
-  return { mac, boot, version, slot, samples: out, wifi_result: wifiResult };
+  return { mac, boot, version, slot, samples: out, wifi_result: wifiResult, ota };
 }
 
 async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
 }
+
+const hex = (digest: ArrayBuffer) =>
+  [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 const error = (code: string, status: number) => Response.json({ error: code }, { status });
 
@@ -166,7 +184,10 @@ async function receive(request: Request, env: Env, now: number): Promise<Respons
     return error("mac_mismatch", 409);
   }
 
+  const percent = report.ota && "percent" in report.ota ? report.ota.percent : null;
+  // 更新中の端末には重ねて配らない
   const offer =
+    percent === null &&
     device.sha256 !== null &&
     device.target_version !== report.version &&
     device.ota_offers < MAX_OTA_OFFERS;
@@ -177,8 +198,17 @@ async function receive(request: Request, env: Env, now: number): Promise<Respons
   );
   await env.DB.batch([
     env.DB.prepare(
-      `UPDATE devices SET version = ?, slot = ?, last_seen_at = ?, ota_offers = ota_offers + ? WHERE id = ?`,
-    ).bind(report.version, report.slot, now, offer ? 1 : 0, device.id),
+      `UPDATE devices SET version = ?, slot = ?, last_seen_at = ?, ota_offers = ota_offers + ?,
+              ota_percent = ?, ota_error = coalesce(?, ota_error) WHERE id = ?`,
+    ).bind(
+      report.version,
+      report.slot,
+      now,
+      offer ? 1 : 0,
+      percent,
+      report.ota && "error" in report.ota ? report.ota.error : null,
+      device.id,
+    ),
     ...report.samples.map((s) =>
       insert.bind(device.id, report.boot, s.seq, now - s.age_ms, ...s.values),
     ),
@@ -192,14 +222,49 @@ async function receive(request: Request, env: Env, now: number): Promise<Respons
   });
 }
 
+/**
+ * 配布中の最新のイメージを R2 に取り込み、その版を返す (取り込み済みなら何もしない)。
+ * 端末は R2 からだけ取る — 配布元が次の版に替わっても、指示した版がそのまま届く
+ */
+async function importLatest(env: Env): Promise<string> {
+  const get = async (path: string) => {
+    const res = await fetch(new URL(path, RELEASE_BASE), { cf: { cacheTtl: 0 } });
+    if (!res.ok) throw new Error(`release_unavailable (${res.status})`);
+    return res;
+  };
+  const { version } = await (await get(`manifest-env.json?t=${Date.now()}`)).json<{ version: string }>();
+  const known = await env.DB.prepare("SELECT version FROM firmware WHERE version = ?").bind(version).first();
+  if (known) return version;
+  const sha = version.split("+")[1];
+  const image = await (await get(`firmware/alc-hub-atoms3-env-app.bin?v=${sha}`)).arrayBuffer();
+  // 版が中身と違うと、入れたあとも配り続けてしまう。端末が名乗る文字列が中に在ることを確かめる
+  const bytes = new Uint8Array(image);
+  if (!sha || bytes[0] !== 0xe9 || bytes.length > MAX_IMAGE || !new TextDecoder("latin1").decode(bytes).includes(sha)) {
+    throw new Error("release_broken");
+  }
+  const hash = hex(await crypto.subtle.digest("SHA-256", image));
+  await env.FIRMWARE.put(`${hash}.bin`, image);
+  await env.DB.prepare("INSERT INTO firmware (version, sha256, size, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
+    .bind(version, hash, bytes.length, Date.now())
+    .run();
+  return version;
+}
+
 /** イメージに秘密は入っていない (Wi-Fi と鍵は端末の NVS)。名前は中身のハッシュ */
-async function firmware(name: string, env: Env): Promise<Response> {
-  const object = await env.FIRMWARE.get(name);
+async function firmware(name: string, env: Env, range: string | null): Promise<Response> {
+  // 端末は途切れたら `bytes=<続き>-` で取り直す。その形だけに応える
+  const from = Number(/^bytes=(\d+)-$/.exec(range ?? "")?.[1] ?? 0);
+  const head = await env.FIRMWARE.head(name);
+  if (!head) return error("not_found", 404);
+  if (from >= head.size) return error("range", 416);
+  const object = await env.FIRMWARE.get(name, { range: { offset: from } });
   if (!object) return error("not_found", 404);
   return new Response(object.body, {
+    status: from > 0 ? 206 : 200,
     headers: {
+      ...(from > 0 ? { "Content-Range": `bytes ${from}-${head.size - 1}/${head.size}` } : {}),
       "Content-Type": "application/octet-stream",
-      "Content-Length": String(object.size),
+      "Content-Length": String(head.size - from),
       // 端末は届いたバイトをそのまま flash へ書く。途中で圧縮・変換させない
       "Cache-Control": "no-transform, max-age=3600",
     },
@@ -210,6 +275,11 @@ export interface DeviceView {
   id: string;
   name: string;
   version: string | null;
+  /** 更新の指示。null は指示なし・済み */
+  update: "sending" | "failed" | null;
+  /** 更新中の % (端末が報告したときだけ) と、直近の失敗の理由 */
+  ota_percent: number | null;
+  ota_error: string | null;
   last_seen_at: number | null;
   wifi_ssid: string | null;
   wifi_state: string | null;
@@ -233,7 +303,10 @@ export class Alc extends WorkerEntrypoint<Env> {
       .bind(Date.now() - WIFI_TTL_MS)
       .run();
     const { results } = await this.env.DB.prepare(
-      `SELECT d.id, d.name, d.version, d.last_seen_at, d.wifi_ssid, d.wifi_state, d.wifi_at,
+      `SELECT d.id, d.name, d.version, d.last_seen_at,
+              CASE WHEN d.target_version IS NULL OR d.target_version = d.version THEN NULL
+                   WHEN d.ota_offers < ${MAX_OTA_OFFERS} OR d.ota_percent IS NOT NULL THEN 'sending' ELSE 'failed' END AS "update",
+              d.ota_percent, d.ota_error, d.wifi_ssid, d.wifi_state, d.wifi_at,
               r.recorded_at, r.temperature_c, r.humidity_pct, r.pressure_hpa
        FROM devices d LEFT JOIN readings r ON r.device_id = d.id
          AND r.recorded_at = (SELECT max(recorded_at) FROM samples WHERE device_id = d.id)
@@ -258,6 +331,16 @@ export class Alc extends WorkerEntrypoint<Env> {
       .bind(mac, name, await sha256Hex(token), tenantId)
       .first("id");
     return id !== null;
+  }
+
+  /** 配布中の最新の版へ更新させる。端末は次の送信の返事で受け取る。指示した版 (端末が無ければ null) */
+  async update(tenantId: string, id: string): Promise<string | null> {
+    const version = await importLatest(this.env);
+    return await this.env.DB.prepare(
+      `UPDATE devices SET target_version = ?, ota_offers = 0, ota_percent = NULL, ota_error = NULL WHERE tenant_id = ? AND id = ? RETURNING target_version`,
+    )
+      .bind(version, tenantId, id)
+      .first<string>("target_version");
   }
 
   /** 次の Wi-Fi を預かり、その番号を返す。前の分は置き換わる。端末が無ければ null */
@@ -286,7 +369,7 @@ export default {
       return receive(request, env, Date.now());
     }
     const image = /^\/v1\/firmware\/([0-9a-f]{64}\.bin)$/.exec(pathname)?.[1];
-    if (request.method === "GET" && image) return firmware(image, env);
+    if (request.method === "GET" && image) return firmware(image, env, request.headers.get("Range"));
     return error("not_found", 404);
   },
 } satisfies ExportedHandler<Env>;
