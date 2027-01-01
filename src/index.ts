@@ -376,6 +376,12 @@ export class Alc extends WorkerEntrypoint<Env> {
     return id !== null;
   }
 
+  /** 端末の名前を変える。鍵と測定はそのまま。端末が無ければ false */
+  async rename(tenantId: string, id: string, name: string): Promise<boolean> {
+    const { meta } = await this.env.DB.prepare("UPDATE devices SET name = ? WHERE tenant_id = ? AND id = ?").bind(name, tenantId, id).run();
+    return meta.changes > 0;
+  }
+
   /** 配布中の最新の版へ更新させる。端末は次の送信の返事で受け取る。指示した版 (端末が無ければ null) */
   async update(tenantId: string, id: string): Promise<string | null> {
     const version = await importLatest(this.env);

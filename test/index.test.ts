@@ -258,6 +258,15 @@ describe("wifi", () => {
     expect((await alc().devices("t-a"))[0]).toMatchObject({ wifi_state: "ok", temperature_c: 19.12 });
   });
 
+  it("名前を変えられる。ほかのテナントの端末は変わらない", async () => {
+    expect(await alc().rename("t-b", "a", "よそ")).toBe(false);
+    expect((await alc().devices("t-a"))[0].name).not.toBe("よそ");
+    expect(await alc().rename("t-a", "a", "釧路 事務所")).toBe(true);
+    expect((await alc().devices("t-a"))[0].name).toBe("釧路 事務所");
+    // 鍵はそのままなので、続けて送れる
+    expect(await viaHttp()).toBeNull();
+  });
+
   it("ほかのテナントの端末には触れず、一覧にパスワードを出さない", async () => {
     expect(await alc().setWifi("t-b", "a", "x", "secret")).toBeNull();
     await alc().setWifi("t-a", "a", "x", "secret");
